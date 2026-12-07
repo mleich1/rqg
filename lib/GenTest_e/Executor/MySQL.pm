@@ -207,6 +207,7 @@ use constant  ER_NONEXISTING_GRANT                              => 1141; # There
 use constant  ER_NO_SUCH_TABLE                                  => 1146; # Table '%-.192s.%-.192s' doesn't exist
 use constant  ER_NONEXISTING_TABLE_GRANT                        => 1147; # There is no such grant defined for user '%-.48s' on host '%-.64s' on table '%-.192s'
 use constant  ER_SYNTAX_ERROR                                   => 1149; # You have an error in your SQL syntax
+use constant  ER_NET_ERROR_ON_WRITE                             => 1160; # Got an error writing communication packets
 use constant  ER_TABLE_CANT_HANDLE_BLOB                         => 1163; # Storage engine %s doesn't support BLOB/TEXT columns
 use constant  ER_WRONG_MRG_TABLE                                => 1168; # Unable to open underlying table which is differently defined or of non-MyISAM type or doesn't exist
 use constant  ER_BLOB_KEY_WITHOUT_LENGTH                        => 1170; # BLOB/TEXT column '%-.192s' used in key specification without a key length
@@ -370,6 +371,7 @@ use constant  ER_FOREIGN_DUPLICATE_KEY_WITHOUT_CHILD_INFO       => 1762;
 use constant  ER_BACKUP_NOT_ENABLED                             => 1789;
 use constant  ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION          => 1792;
 use constant  ER_INNODB_NO_FT_TEMP_TABLE                        => 1796; # Cannot create FULLTEXT index on temporary InnoDB table
+use constant  ER_IO_WRITE_ERROR                                 => 1811; # IO Write error: (%d, %s) %s
 use constant  ER_INNODB_INDEX_CORRUPT                           => 1817; # Index corrupt: %s
 use constant  ER_DUP_CONSTRAINT_NAME                            => 1826; # Duplicate %s constraint name '%s'
 use constant  ER_FK_COLUMN_CANNOT_DROP                          => 1828; # Cannot drop column 'c7': needed in a foreign key constraint 'table200_innodb_int_autoinc_ibfk_1'
@@ -486,6 +488,7 @@ use constant  ER_PERIOD_FIELD_WRONG_ATTRIBUTES                  => 4155;
 use constant  ER_PERIOD_NOT_FOUND                               => 4156;
 use constant  ER_PERIOD_COLUMNS_UPDATED                         => 4157;
 use constant  ER_PERIOD_CONSTRAINT_DROP                         => 4158;
+use constant  ER_REQUIRES_BINLOG_ENGINE                         => 4283; # Using %s requires using binlog_storage_engine
 
 my %err2type = (
 
@@ -616,6 +619,7 @@ my %err2type = (
     ER_INVALID_ROLE()                                   => STATUS_SEMANTIC_ERROR,
     ER_INVALID_TYPE_FOR_JSON()                          => STATUS_SEMANTIC_ERROR,
     ER_INVISIBLE_NOT_NULL_WITHOUT_DEFAULT()             => STATUS_SEMANTIC_ERROR,
+    ER_IO_WRITE_ERROR()                                 => STATUS_SEMANTIC_ERROR,
     ER_ISOLATION_MODE_NOT_SUPPORTED()                   => STATUS_UNSUPPORTED,
     ER_JSON_BAD_ONE_OR_ALL_ARG()                        => STATUS_SEMANTIC_ERROR,
     ER_JSON_DOCUMENT_NULL_KEY()                         => STATUS_SEMANTIC_ERROR,
@@ -648,6 +652,7 @@ my %err2type = (
     ER_NONEXISTING_TABLE_GRANT()                        => STATUS_SEMANTIC_ERROR,
     ER_NONUNIQ_TABLE()                                  => STATUS_SEMANTIC_ERROR,
     ER_NONUPDATEABLE_COLUMN()                           => STATUS_SEMANTIC_ERROR,
+    ER_NET_ERROR_ON_WRITE()                             => STATUS_SEMANTIC_ERROR,
     ER_NON_GROUPING_FIELD_USED()                        => STATUS_SEMANTIC_ERROR,
     ER_NON_INSERTABLE_TABLE()                           => STATUS_SEMANTIC_ERROR,
     ER_NON_UNIQ_ERROR()                                 => STATUS_SEMANTIC_ERROR,
@@ -698,6 +703,7 @@ my %err2type = (
     ER_REFERENCED_TRG_DOES_NOT_EXIST()                  => STATUS_SEMANTIC_ERROR,
     ER_REORG_HASH_ONLY_ON_SAME_NO()                     => STATUS_SEMANTIC_ERROR,
     ER_REORG_NO_PARAM_ERROR()                           => STATUS_SEMANTIC_ERROR,
+    ER_REQUIRES_BINLOG_ENGINE()                         => STATUS_SEMANTIC_ERROR,
     ER_RESIGNAL_WITHOUT_ACTIVE_HANDLER()                => STATUS_SEMANTIC_ERROR,
     ER_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET()         => STATUS_SEMANTIC_ERROR,
     ER_ROW_IS_REFERENCED()                              => STATUS_SEMANTIC_ERROR,
@@ -1146,7 +1152,21 @@ sub init {
             return $status if $status != STATUS_OK;
             my $trace_addition = '/* E_R ' . $executor->role . ' QNO 0 CON_ID ' .
                                  $executor->connectionId() . ' */ ';
-            my $aux_query = 'SET @@innodb_lock_wait_timeout = 30 ' . $trace_addition;
+            # A server started with --skip-innodb has no innodb_lock_wait_timeout.
+            my $aux_query = "SELECT COUNT(*) FROM information_schema.SESSION_VARIABLES " .
+                            "WHERE VARIABLE_NAME = 'innodb_lock_wait_timeout' " . $trace_addition;
+            SQLtrace::sqltrace_before_execution($aux_query);
+            my ($have_innodb) = $executor->dbh->selectrow_array($aux_query);
+            SQLtrace::sqltrace_after_execution($executor->dbh->err);
+            if (not defined $have_innodb) {
+                my $status = $err2type{$executor->dbh->err} || STATUS_CRITICAL_FAILURE;
+                say("ERROR: $who_am_i Role: " . $executor->role . " query ->" . $aux_query .
+                    "<- failed: " . $executor->dbh->err . " " . $executor->dbh->errstr . " " .
+                    Basics::return_status_text($status));
+                return $status;
+            }
+            return STATUS_OK if 0 == $have_innodb;
+            $aux_query = 'SET @@innodb_lock_wait_timeout = 30 ' . $trace_addition;
             my $status = GenTest_e::Executor::MySQL::run_do($executor->dbh, $executor->role,
                                                             $aux_query);
             if (STATUS_OK != $status) {
@@ -1762,6 +1782,9 @@ sub execute {
                         ($ct_Msg_text =~ /Deadlock found when trying to get lock/) or
                         ($ct_Msg_text =~ /Lock wait timeout exceeded/)             or
                         ($ct_Msg_text =~ /Table .{1,200} was not locked with LOCK TABLES/) or
+                        # A MERGE table reports 'Corrupt' if opening a child table gets rejected
+                        # because of a BACKUP STAGE active in the own session.
+                        ($ct_Msg_text =~ /Can\'t execute the command as you have a BACKUP STAGE active/) or
                         ($ct_Msg_text =~ /Query execution was interrupted/)        or
                         ($ct_Msg_text =~ /Can\'t execute the command as you have a BACKUP STAGE active/) or
                         ($ct_Msg_text =~ /Query was interrupted/)  ) {

@@ -319,6 +319,10 @@ sub monitor_nonthreaded {
             "SELECT THREAD_ID, LOCK_MODE, LOCK_DURATION, LOCK_TYPE, TABLE_NAME " .
             "FROM information_schema.METADATA_LOCK_INFO " .
             "WHERE TABLE_SCHEMA != 'information_schema'" , ) {
+            # A server started with --skip-innodb answers with 1286. give_up would turn that into
+            # STATUS_CRITICAL_FAILURE and skip the backtrace and core of the hang.
+            next if "SHOW ENGINE INNODB STATUS" eq $query and
+                    not defined $reporter->serverVariable('innodb_page_size');
             say("DEBUG: $who_am_i Setting alarm with timeout $alarm_timeout" . "s.");
             alarm ($alarm_timeout);
             $result = $executor->execute($query);
