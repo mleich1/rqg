@@ -44,9 +44,9 @@ then
    echo $USAGE
    exit
 fi
-if [ ! -e "$ZZ_GRAMMAR" ]
+if [ ! -e "$SQL_GRAMMAR" ]
 then
-   echo "ERROR: SQL_GRAMMAR '$ZZ_GRAMMAR' does not exist."
+   echo "ERROR: SQL_GRAMMAR '$SQL_GRAMMAR' does not exist."
    exit
 fi
 if [ "$ZZ_GRAMMAR" = "" ]
